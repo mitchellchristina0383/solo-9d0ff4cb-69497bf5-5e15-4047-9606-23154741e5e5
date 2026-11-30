@@ -1,0 +1,23 @@
+services:
+  waybill-api:
+    build: .
+    image: waybill-box-migration:latest
+    container_name: waybill-box-migration
+    ports:
+      - "8000:8000"
+    environment:
+      APP_DATA_DIR: /app/data
+      # 后台自动回填每批大小与批间停顿（秒）
+      BACKFILL_BATCH_SIZE: "3"
+      BACKFILL_INTERVAL: "0.2"
+      # 设为 true 时容器启动即开始后台自动回填；默认 false，在 /docs 手动分批演示
+      AUTO_START_BACKFILL: "false"
+    volumes:
+      # 旧库样例与新库都落在宿主机，重启不丢数据、回填可续跑
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
