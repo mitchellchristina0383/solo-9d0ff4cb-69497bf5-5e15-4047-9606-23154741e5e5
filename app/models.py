@@ -76,6 +76,24 @@ class BackfillStatus(BaseModel):
     failed: int
     total_known: int
     legacy_total: int
+    background_state: str = Field(
+        description="后台回填生命周期：running=运行中；stopping=停止收尾中（未停稳，拒绝启动）；stopped=已停稳"
+    )
+    background_running: bool = Field(
+        description="后台线程是否仍存活（running 或 stopping）；为 false 才表示彻底停稳"
+    )
+
+
+class BackfillStartResult(BaseModel):
+    started: bool = Field(description="本次调用是否真正启动了新一轮")
+    state: str = Field(description="running / stopping / stopped")
+    background_running: bool
+
+
+class BackfillStopResult(BaseModel):
+    accepted: bool = Field(description="本次请求是否受理了停止（本就在运行或收尾中）")
+    stopped: bool = Field(description="答复时是否已停稳；False 表示仍在收尾（stopping）")
+    state: str = Field(description="running / stopping / stopped")
     background_running: bool
 
 

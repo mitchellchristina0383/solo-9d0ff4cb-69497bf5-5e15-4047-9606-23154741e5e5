@@ -10,6 +10,11 @@ services:
       # 后台自动回填每批大小与批间停顿（秒）
       BACKFILL_BATCH_SIZE: "3"
       BACKFILL_INTERVAL: "0.2"
+      # 停止接口等待停稳的最长秒数（上限 5 秒）；超时未停稳答复 stopping
+      BACKFILL_STOP_TIMEOUT: "5"
+      # 演示钩子：每张运单物化的额外耗时（秒），模拟"箱号明细还没写完"，
+      # 让 停止→stopping→停稳 的过程在 /docs 肉眼可见；生产环境设为 0
+      BACKFILL_WAYBILL_DELAY: "2"
       # 设为 true 时容器启动即开始后台自动回填；默认 false，在 /docs 手动分批演示
       AUTO_START_BACKFILL: "false"
     volumes:

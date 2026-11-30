@@ -7,10 +7,13 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from . import backfill, services
+from .config import settings
 from .database import init_db
 from .models import (
     BackfillBatchResult,
+    BackfillStartResult,
     BackfillStatus,
+    BackfillStopResult,
     BoxOperation,
     LegacyReplaceRequest,
     LegacyWaybillPayload,
@@ -148,22 +151,36 @@ def admin_run_batch(batch_size: int = Query(3, ge=1, le=500)) -> dict:
 
 @app.post(
     "/api/admin/backfill/start",
-    summary="启动后台自动回填（分批循环直到完成）",
+    response_model=BackfillStartResult,
+    responses={409: {"description": "上一轮尚未停稳（stopping），拒绝启动"}},
+    summary="启动后台自动回填（上一轮 stopping 收尾期间拒绝启动，返回 409）",
     tags=["回填管理"],
 )
-def admin_start_backfill() -> dict:
-    started = backfill.start_runner()
-    return {"started": started, "running": backfill.runner_is_running()}
+def admin_start_backfill() -> dict | JSONResponse:
+    result = backfill.start_runner()
+    if result["state"] == "stopping":
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "上一轮后台回填正在停止收尾，尚未停稳，请待停稳后再启动",
+                **result,
+            },
+        )
+    return result
 
 
 @app.post(
     "/api/admin/backfill/stop",
-    summary="停止后台自动回填（已处理批次不回滚，重启/再次 start 可继续）",
+    response_model=BackfillStopResult,
+    summary=(
+        "停止后台自动回填：已认领批次收尾后停稳，余下运单留待续跑；"
+        f"最多等 {settings.backfill_stop_timeout_seconds:g} 秒，"
+        "未停稳时答复 stopping（此时拒绝再次 start）"
+    ),
     tags=["回填管理"],
 )
 def admin_stop_backfill() -> dict:
-    stopped = backfill.stop_runner()
-    return {"stopped": stopped, "running": backfill.runner_is_running()}
+    return backfill.stop_runner(timeout=settings.backfill_stop_timeout_seconds)
 
 
 @app.get(

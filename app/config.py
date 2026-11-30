@@ -21,6 +21,11 @@ class Settings:
     backfill_batch_size: int = int(os.environ.get("BACKFILL_BATCH_SIZE", "3"))
     # 两批之间的停顿秒，给在线改箱让出写窗口，也便于演示交错
     backfill_interval_seconds: float = float(os.environ.get("BACKFILL_INTERVAL", "0.2"))
+    # 停止接口等待后台线程停稳的最长秒数；超时未停稳则答复"正在停止"
+    backfill_stop_timeout_seconds: float = float(os.environ.get("BACKFILL_STOP_TIMEOUT", "5.0"))
+    # 演示/自测钩子：每张运单物化前的额外耗时（秒），模拟"箱号明细还没写完"，
+    # 让停止-收尾过程在 /docs 演示中肉眼可见；生产保持 0
+    backfill_waybill_delay_seconds: float = float(os.environ.get("BACKFILL_WAYBILL_DELAY", "0"))
 
 
 settings = Settings()

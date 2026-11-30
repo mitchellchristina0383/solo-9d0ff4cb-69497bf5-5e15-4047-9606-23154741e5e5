@@ -6,6 +6,8 @@
   C. 旧端过期提交：409、当前箱号保留、拿新修订号重试成功
   D. 重启续跑：processing 回收、进度不丢
   E. 后台回填线程与在线改箱并发不冲突
+  F. 启停接口：未停稳显示 stopping 并拒绝启动、只收尾已认领批次、
+     收尾期间改箱/手动回填照常、停稳后可重启且旧停止请求不影响新一轮
 
 用法： PYTHONPATH=.pydeps python3 scripts/smoke_test.py
 """
@@ -15,6 +17,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPS = os.path.join(ROOT, ".pydeps")
@@ -31,6 +35,15 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     print(f"[{PASS if cond else FAIL}] {name}" + (f" -- {detail}" if detail else ""))
     if not cond:
         raise AssertionError(f"{name}: {detail}")
+
+
+def wait_for(cond, timeout: float = 10.0, interval: float = 0.02) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(interval)
+    return False
 
 
 def main() -> int:
@@ -162,6 +175,80 @@ def main() -> int:
               final_st["done"] == 6 and final_st["pending"] == 0
               and all(f"BOX-LIVE-{i}" in w6["boxes"] for i in range(10)),
               f"mid={mid_st}, final={final_st}, w6_rev={w6['revision']}")
+
+        # ---- F. 启停接口生命周期（慢批次模拟"箱号明细还没写完"） ----
+        boxes4 = os.path.join(tmp, "boxes4.db")
+        os.environ["BOXES_DB_PATH"] = boxes4
+        object.__setattr__(settings, "boxes_db_path", boxes4)
+        init_db()
+        backfill.seed_pending()
+        # 单批 2 张 × 1s ≈ 2s，远超 0.3s 停止等待 → 停止请求必然在未停稳时返回
+        object.__setattr__(settings, "backfill_waybill_delay_seconds", 1.0)
+        object.__setattr__(settings, "backfill_stop_timeout_seconds", 0.3)
+        try:
+            r = c.post("/api/admin/backfill/start").json()
+            check("F1 启动后台回填", r["started"] is True and r["state"] == "running")
+            check("F2 等第一批被认领",
+                  wait_for(lambda: c.get("/api/admin/backfill/status").json()["processing"] > 0))
+
+            r = c.post("/api/admin/backfill/stop").json()
+            check("F3 未停稳时答复正在停止",
+                  r["accepted"] is True and r["stopped"] is False and r["state"] == "stopping",
+                  str(r))
+            st = c.get("/api/admin/backfill/status").json()
+            check("F4 进度查询同步显示正在停止",
+                  st["background_state"] == "stopping" and st["background_running"] is True)
+
+            r = c.post("/api/admin/backfill/start")
+            check("F5 stopping 期间拒绝启动(409)",
+                  r.status_code == 409 and r.json()["state"] == "stopping", str(r.status_code))
+
+            # 收尾期间：扫描改箱与手动回填照常提交
+            r = c.post("/api/scan/waybills/WB0006/boxes", json={"box_no": "BOX-DRAIN"})
+            check("F6 收尾期间扫描改箱照常", r.status_code == 200 and r.json()["changed"] is True)
+            r = c.post("/api/admin/backfill/run?batch_size=1").json()
+            check("F7 收尾期间手动回填照常", r["claimed"] == 1, str(r["processed_codes"]))
+
+            check("F8 收尾结束后停稳",
+                  wait_for(lambda: c.get("/api/admin/backfill/status").json()
+                           ["background_state"] == "stopped"))
+            st = c.get("/api/admin/backfill/status").json()
+            check("F9 只收尾已认领批次，余下留待续跑",
+                  st["processing"] == 0 and st["pending"] > 0, str(st))
+
+            # 在另一线程发停止请求（它会等新一轮收尾才返回），验证旧请求不影响新轮次
+            r = c.post("/api/admin/backfill/start").json()
+            check("F10 停稳后可重新启动", r["started"] is True)
+            check("F11 等新一轮认领",
+                  wait_for(lambda: c.get("/api/admin/backfill/status").json()["processing"] > 0))
+            holder: dict = {}
+            t = threading.Thread(
+                target=lambda: holder.update(c.post("/api/admin/backfill/stop").json()),
+                name="smoke-stale-stop",
+            )
+            t.start()
+            check("F12 新一轮停稳",
+                  wait_for(lambda: c.get("/api/admin/backfill/status").json()
+                           ["background_state"] == "stopped"))
+            t.join(timeout=10)
+            r = c.post("/api/admin/backfill/start").json()
+            check("F13 旧停止请求返回后新一轮照常启动",
+                  r["started"] is True and r["state"] == "running", str(r))
+            runners = [x for x in threading.enumerate()
+                       if x.name.startswith("backfill-runner") and x.is_alive()]
+            check("F14 任何时刻只有一轮后台线程", len(runners) == 1, str(len(runners)))
+        finally:
+            # 恢复计时并彻底停稳，再补跑剩余运单
+            object.__setattr__(settings, "backfill_waybill_delay_seconds", 0.0)
+            object.__setattr__(settings, "backfill_stop_timeout_seconds", 5.0)
+            backfill.stop_runner(timeout=5.0)
+            wait_for(lambda: backfill.runner_state() == "stopped")
+        c.post("/api/admin/backfill/run?batch_size=10")
+        st = c.get("/api/admin/backfill/status").json()
+        w6 = c.get("/api/scan/waybills/WB0006").json()
+        check("F15 续跑完成且收尾期间的改箱保留",
+              st["done"] == 6 and st["pending"] == 0 and "BOX-DRAIN" in w6["boxes"],
+              str(st))
 
     n_fail = sum(1 for r in results if r[0] == FAIL)
     print(f"\n冒烟自测结束: {len(results) - n_fail}/{len(results)} 通过"
